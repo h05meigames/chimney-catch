@@ -147,9 +147,32 @@ const apiBase = `http://localhost:${api.address().port}`;
   check("lowest kept score is 40", b.data.entries[19].score === 40);
 }
 
+// 6. Stale-reading store: the live bug. Replay the production scenario.
+process.env.CHIMNEY_STORE = "stale";
+{
+  const first = await submit(apiBase, { name: "Test", score: 50, clientId: "stale-1", durationMs: 45000 });
+  check("stale: first submit 201", first.status === 201);
+  const b1 = await call(apiBase, "/api/leaderboard");
+  check("stale: leaderboard shows the 50 point score", b1.status === 200 && b1.data.entries.some((e) => e.name === "Test" && e.score === 50));
+  const again = await submit(apiBase, { name: "Test", score: 50, clientId: "stale-1", durationMs: 45000 });
+  check("stale: rapid resubmit 429", again.status === 429);
+  const second = await submit(apiBase, { name: "Second", score: 55, clientId: "stale-2", durationMs: 45000 });
+  check("stale: second submit 201", second.status === 201);
+  const b2 = await call(apiBase, "/api/leaderboard");
+  check("stale: leaderboard holds both scores", b2.status === 200 && b2.data.entries.some((e) => e.score === 50) && b2.data.entries.some((e) => e.score === 55));
+  const more = [];
+  for (let i = 0; i < 6; i++) {
+    more.push(await submit(apiBase, { name: "S" + i, score: 5 * (i + 1), clientId: "stale-bulk-" + i, durationMs: 45000 }));
+  }
+  check("stale: 6 rapid submits all 201", more.every((r) => r.status === 201));
+  const b3 = await call(apiBase, "/api/leaderboard");
+  check("stale: all 8 scores present", b3.status === 200 && b3.data.entries.length === 8);
+}
+process.env.CHIMNEY_STORE = "memory";
+
 api.close();
 
-// 6. Static folder serves the main page
+// 7. Static folder serves the main page
 const web = staticServer();
 await new Promise((r) => web.listen(0, r));
 const webBase = `http://localhost:${web.address().port}`;

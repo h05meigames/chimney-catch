@@ -4,6 +4,7 @@
 // points-per-second cap), scores must be multiples of 5 (every award in the
 // game is +10 or +25), names are sanitized and length limited, and one
 // client cannot submit twice within 10 seconds.
+import { randomBytes } from "node:crypto";
 import { getStore } from "@netlify/blobs";
 import type { Context, Config } from "@netlify/server";
 
@@ -64,7 +65,41 @@ function blobsStore(): KVStore {
 
 function dataStore(): KVStore {
   if (process.env.CHIMNEY_STORE === "memory") return memoryStore("chimney-catch");
+  if (process.env.CHIMNEY_STORE === "stale") return staleStore("chimney-catch");
   return blobsStore();
+}
+
+const STALE_READS = 3;
+const staleStores = new Map<string, { visible: Map<string, string | null>; pending: Map<string, { value: string; readsLeft: number }> }>();
+
+function staleStore(name: string): KVStore {
+  let state = staleStores.get(name);
+  if (!state) {
+    state = { visible: new Map<string, string | null>(), pending: new Map<string, { value: string; readsLeft: number }>() };
+    staleStores.set(name, state);
+  }
+  const { visible, pending } = state;
+  return {
+    get: async (key: string) => {
+      const p = pending.get(key);
+      if (p) {
+        if (p.readsLeft > 0) {
+          p.readsLeft--;
+          return visible.get(key) ?? null;
+        }
+        visible.set(key, p.value);
+        pending.delete(key);
+        return p.value;
+      }
+      return visible.get(key) ?? null;
+    },
+    set: async (key: string, value: string) => {
+      const p = pending.get(key);
+      const effective = p ? p.value : (visible.get(key) ?? null);
+      if (effective === value) return;
+      pending.set(key, { value, readsLeft: STALE_READS });
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +139,17 @@ async function readBody(req: Request): Promise<Record<string, unknown> | null> {
 }
 
 async function loadBoard(store: KVStore): Promise<Entry[]> {
-  const raw = await store.get("leaderboard");
+  return parseBoard(await store.get("leaderboard"));
+}
+
+const VERIFY_ATTEMPTS = 8;
+const VERIFY_BACKOFF_MS = [250, 250, 500, 500, 1000, 1000, 2000, 2000];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseBoard(raw: string | null): Entry[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw) as Entry[];
@@ -112,6 +157,40 @@ async function loadBoard(store: KVStore): Promise<Entry[]> {
   } catch {
     return [];
   }
+}
+
+// Save one key and confirm the write is visible through a fresh read,
+// retrying with an idempotent re-apply on stale reads. Before the first
+// save, apply the write to the freshest state read, so a stale initial
+// load cannot silently drop an update. Returns the confirmed stored value,
+// "conflict" when the fresh state no longer allows the write, or null when
+// the write cannot be confirmed (caller answers 503).
+async function saveKeyVerified(
+  store: KVStore,
+  key: string,
+  value: string,
+  reapply: (freshRaw: string) => string | "already" | "conflict",
+): Promise<string | "conflict" | null> {
+  const fresh0 = await store.get(key);
+  let current = value;
+  if (fresh0 !== null) {
+    const next = reapply(fresh0);
+    if (next === "conflict") return "conflict";
+    current = next === "already" ? fresh0 : next;
+  }
+  for (let attempt = 0; attempt < VERIFY_ATTEMPTS; attempt++) {
+    await store.set(key, current);
+    const seen = await store.get(key);
+    if (seen === current) return seen;
+    if (attempt === VERIFY_ATTEMPTS - 1) break;
+    await sleep(VERIFY_BACKOFF_MS[Math.min(attempt, VERIFY_BACKOFF_MS.length - 1)]);
+    const freshRaw = await store.get(key);
+    if (freshRaw === null) continue;
+    const next = reapply(freshRaw);
+    if (next === "conflict") return "conflict";
+    current = next === "already" ? freshRaw : next;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -171,24 +250,46 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     }
 
     const lastKey = `submit:${clientId}`;
-    const lastRaw = await store.get(lastKey);
     const now = Date.now();
+    const stamp = `${now}:${randomBytes(6).toString("base64url")}`;
+    const lastRaw = await store.get(lastKey);
     if (lastRaw) {
-      const lastAt = Number(lastRaw);
+      const lastAt = Number(lastRaw.split(":")[0]);
       if (Number.isFinite(lastAt) && now - lastAt < SUBMIT_COOLDOWN_MS) {
         return error("Please wait a few seconds before submitting again", 429);
       }
     }
-    await store.set(lastKey, String(now));
+    const cooldown = await saveKeyVerified(store, lastKey, stamp, (freshRaw) => {
+      if (freshRaw === stamp) return "already";
+      const lastAt = Number(freshRaw.split(":")[0]);
+      if (Number.isFinite(lastAt) && now - lastAt < SUBMIT_COOLDOWN_MS) return "conflict";
+      return stamp;
+    });
+    if (cooldown === "conflict") {
+      return error("Please wait a few seconds before submitting again", 429);
+    }
+    if (cooldown === null) {
+      return error("Storage is temporarily unavailable, please try again", 503);
+    }
 
-    const board = await loadBoard(store);
     const entry: Entry = { name, score, date: new Date().toISOString() };
+    const board = await loadBoard(store);
     board.push(entry);
     board.sort((a, b) => b.score - a.score || a.date.localeCompare(b.date));
     const trimmed = board.slice(0, LEADERBOARD_SIZE);
-    await store.set("leaderboard", JSON.stringify(trimmed));
-    const rank = trimmed.indexOf(entry) + 1;
-    return json({ rank: rank === 0 ? null : rank, entries: trimmed }, 201);
+    const boardRaw = await saveKeyVerified(store, "leaderboard", JSON.stringify(trimmed), (freshRaw) => {
+      const freshBoard = parseBoard(freshRaw);
+      if (freshBoard.some((e) => e.name === entry.name && e.score === entry.score && e.date === entry.date)) return "already";
+      freshBoard.push(entry);
+      freshBoard.sort((a, b) => b.score - a.score || a.date.localeCompare(b.date));
+      return JSON.stringify(freshBoard.slice(0, LEADERBOARD_SIZE));
+    });
+    if (boardRaw === null || boardRaw === "conflict") {
+      return error("Storage is temporarily unavailable, please try again", 503);
+    }
+    const confirmed = parseBoard(boardRaw);
+    const rank = confirmed.findIndex((e) => e.name === entry.name && e.score === entry.score && e.date === entry.date) + 1;
+    return json({ rank: rank === 0 ? null : rank, entries: confirmed }, 201);
   }
 
   return error("Not found", 404);
