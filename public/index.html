@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chimney Catch - Catch the Gifts</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <h1>Chimney Catch</h1>
+  <p class="tagline">Catch the gifts, dodge the coal. You have 45 seconds and 3 lives.</p>
+</header>
+
+<main>
+  <section id="game-box">
+    <div id="hud">
+      <span>Score: <strong id="score">0</strong></span>
+      <span>Time: <strong id="timer">45</strong>s</span>
+      <span>Lives: <strong id="lives">3</strong></span>
+    </div>
+    <canvas id="game" width="480" height="560"></canvas>
+    <div id="controls">
+      <button id="btn-start" type="button">Start game</button>
+      <p class="hint">Move with your mouse, touch, or arrow keys.</p>
+    </div>
+
+    <div id="game-over" hidden>
+      <h2>Time up!</h2>
+      <p>Your score: <strong id="final-score">0</strong></p>
+      <form id="form-score">
+        <label for="player-name">Display name for the leaderboard</label>
+        <input id="player-name" type="text" maxlength="20" placeholder="Your name" required>
+        <button type="submit">Submit score</button>
+      </form>
+      <p id="submit-message" role="status"></p>
+      <button id="btn-again" type="button">Play again</button>
+    </div>
+  </section>
+
+  <section id="board-box">
+    <h2>Global leaderboard</h2>
+    <p class="note">Top 20 scores from players everywhere.</p>
+    <ol id="leaderboard"></ol>
+    <p id="board-message" role="status"></p>
+  </section>
+
+  <p id="message" role="status"></p>
+</main>
+
+<footer>
+  <p>Chimney Catch runs on Netlify Server. Scores are checked server side, so only real 45 second games count.</p>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
